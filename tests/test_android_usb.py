@@ -7,7 +7,7 @@ import time
 from unittest.mock import patch
 from tools.android_usb import (Device, Refused, parse_usb, parse_packages,
                                parse_processes, parse_services, parse_details,
-                               bounded_capture, local_environment, checked, require_local_server, permission_details)
+                               bounded_capture, local_environment, checked, require_local_server, permission_details, lifecycle_record, component_package, removal_plan)
 
 HEADER = "List of devices attached\n"
 USB = "fake device usb:1-1 transport_id:8\n"
@@ -136,6 +136,54 @@ class PermissionTests(unittest.TestCase):
         with self.assertRaises(Refused): permission_details(self.fixture().replace("granted=false","granted=maybe"),"org.example","0")
     def test_duplicate_packages_heading(self):
         with self.assertRaises(Refused): permission_details(self.fixture()+"Packages:\n","org.example","0")
+
+class LifecycleTests(unittest.TestCase):
+    def fixture(self):
+        return ("Packages:\n  Package [org.example] (fixture):\n"
+                "    versionName=1.2\n    versionCode=3 minSdk=26\n"
+                "    pkgFlags=[ HAS_CODE ]\n    privateFlags=[ ]\n"
+                "    User 0: installed=true hidden=false suspended=false stopped=false enabled=0\n"
+                "    User 10: installed=true hidden=false suspended=false stopped=true enabled=3\n"
+                "Queries:\n    User 0:\n")
+    def test_state(self):
+        self.assertEqual(lifecycle_record(self.fixture(),"org.example","0")["user_state"]["enabled"],0)
+    def test_other_user(self):
+        self.assertTrue(lifecycle_record(self.fixture(),"org.example","10")["user_state"]["stopped"])
+    def test_missing_user(self):
+        with self.assertRaises(Refused): lifecycle_record(self.fixture(),"org.example","9")
+    def test_invalid_state(self):
+        with self.assertRaises(Refused): lifecycle_record(self.fixture().replace("enabled=0","enabled=9"),"org.example","0")
+    def test_duplicate_state(self):
+        with self.assertRaises(Refused): lifecycle_record(self.fixture().replace("enabled=0","enabled=0 enabled=1"),"org.example","0")
+    def test_missing_flags(self):
+        with self.assertRaises(Refused): lifecycle_record(self.fixture().replace("    privateFlags=[ ]\n",""),"org.example","0")
+    def test_component(self):
+        self.assertEqual(component_package("priority=0\norg.example/.Home\n"),"org.example")
+    def test_unknown_component(self):
+        for value in ("null","No activity found","org.example/;id",""):
+            self.assertIsNone(component_package(value))
+    def plan(self,kind="third_party",home="org.home",ime="org.ime",fixture=None):
+        state=lifecycle_record(fixture or self.fixture(),"org.example","0")
+        return removal_plan("org.example","0",kind,state,home,ime)
+    def test_review_not_approval(self):
+        p=self.plan(); self.assertEqual(p["decision"],"review_required"); self.assertFalse(p["mutation_allowed"])
+        self.assertIn("device_admin_and_owner_policy",p["unresolved_checks"])
+    def test_system(self):
+        self.assertIn("system_package",self.plan(kind="system")["known_blockers"])
+    def test_home(self):
+        self.assertIn("active_home",self.plan(home="org.example")["known_blockers"])
+    def test_ime(self):
+        self.assertIn("active_input_method",self.plan(ime="org.example")["known_blockers"])
+    def test_unknown_roles(self):
+        p=self.plan(home=None,ime=None)
+        self.assertIn("current_home",p["unresolved_checks"]); self.assertIn("current_input_method",p["unresolved_checks"])
+    def test_flag_protection(self):
+        f=self.fixture().replace("HAS_CODE","SYSTEM UPDATED_SYSTEM_APP PERSISTENT").replace("privateFlags=[ ]","privateFlags=[ PRIVILEGED ]")
+        p=self.plan(fixture=f); self.assertEqual(p["decision"],"blocked_protected")
+        self.assertEqual(set(p["known_blockers"]),{"system_package","persistent_package","privileged_package"})
+    def test_shared_user(self):
+        f=self.fixture().replace("    pkgFlags=", "    sharedUser=synthetic\n    pkgFlags=")
+        self.assertIn("shared_user",self.plan(fixture=f)["known_blockers"])
 
 class CaptureTests(unittest.TestCase):
     def run_python(self, source, **kw):

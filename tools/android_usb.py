@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "0.1.2-dev"
+VERSION = "0.1.3-dev"
 PACKAGE = re.compile(r"(?:android|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)")
 MAX_OUTPUT = 2_000_000
 
@@ -254,6 +254,70 @@ def permission_details(output, package, user):
                     "grant_note":"Runtime states are observed for the current user; install states are package-wide. Missing evidence is unknown. AppOps, special access, policy and effective access are not evaluated."})
     return details
 
+def component_package(output):
+    lines = output.strip().splitlines()
+    if not lines:
+        return None
+    component = lines[-1]
+    if "/" not in component:
+        return None
+    package, cls = component.split("/", 1)
+    if not PACKAGE.fullmatch(package) or not re.fullmatch(r"[A-Za-z0-9_.$]+", cls):
+        return None
+    return package
+
+def lifecycle_record(output, package, user):
+    block = package_block(output, package)
+    details = parse_details("\n".join(block), package)
+    records = [line for line in block if re.match(r"^    User [0-9]+:", line)]
+    matches = [line for line in records if line.startswith("    User "+user+":")]
+    if len(matches) != 1:
+        raise Refused("Unique current-user state unavailable")
+    state = {}
+    for key in ("installed", "hidden", "suspended", "stopped", "enabled"):
+        values = re.findall(r"(?:^| )"+key+r"=([^ ]+)", matches[0])
+        allowed = ("0","1","2","3","4") if key=="enabled" else ("true","false")
+        if len(values)!=1 or values[0] not in allowed:
+            raise Refused("Unrecognized package lifecycle state")
+        state[key] = int(values[0]) if key=="enabled" else values[0]=="true"
+    if not state["installed"]:
+        raise Refused("Package not installed in current user")
+    flags = {}
+    for key in ("pkgFlags", "privateFlags"):
+        rows = [line for line in block if line.startswith("    "+key+"=")]
+        if len(rows)!=1:
+            raise Refused("Unique package flags unavailable")
+        match = re.fullmatch(r"    "+key+r"=\[([A-Za-z0-9_ ]*)\]", rows[0])
+        if not match:
+            raise Refused("Unrecognized package flags")
+        flags[key] = set(match[1].split())
+    return {"version_name":details["version_name"],"version_code":details["version_code"],
+            "user_state":state, "system_flag":"SYSTEM" in flags["pkgFlags"],
+            "persistent":"PERSISTENT" in flags["pkgFlags"],
+            "updated_system":"UPDATED_SYSTEM_APP" in flags["pkgFlags"],
+            "privileged":"PRIVILEGED" in flags["privateFlags"],
+            "shared_user_record":any(line.startswith("    sharedUser=") for line in block)}
+
+def removal_plan(package, user, kind, state, home, ime):
+    blockers = []
+    if kind=="system" or package=="android" or state["system_flag"] or state["updated_system"]:
+        blockers.append("system_package")
+    if state["persistent"]: blockers.append("persistent_package")
+    if state["privileged"]: blockers.append("privileged_package")
+    if state["shared_user_record"]: blockers.append("shared_user")
+    if home==package: blockers.append("active_home")
+    if ime==package: blockers.append("active_input_method")
+    unresolved = ["device_admin_and_owner_policy", "dependencies_and_other_critical_roles",
+                  "other_profiles", "data_recovery_and_reinstall", "explicit_owner_authorization"]
+    if home is None: unresolved.append("current_home")
+    if ime is None: unresolved.append("current_input_method")
+    return {"package":package,"user":int(user),"kind":kind,"observed":state,
+            "known_blockers":blockers,"unresolved_checks":unresolved,
+            "decision":"blocked_protected" if blockers else "review_required",
+            "mutation_allowed":False,"read_only":True,
+            "note":"No removal authorization or safety guarantee. Package-wide flags and active roles are partial observations."}
+
+
 class Device:
     def __init__(self, adb, run=checked):
         self.adb, self.run = adb, run
@@ -313,6 +377,27 @@ class Device:
             raise Refused("Invalid package identifier")
         if package not in self.packages():
             raise Refused("Package not installed in current user")
+        if args.command == "removal-plan":
+            system, third = self.packages("-s"), self.packages("-3")
+            if (package in system)==(package in third):
+                raise Refused("Package classification ambiguous")
+            state = lifecycle_record(self.shell("dumpsys", "package", package), package, self.user)
+            def observe_role(*parts):
+                try:
+                    return component_package(self.shell(*parts))
+                except Refused:
+                    # An unavailable role cannot become a negative result.
+                    return None
+            home = observe_role("cmd","package","resolve-activity","--brief","--user",self.user,
+                                "-a","android.intent.action.MAIN","-c","android.intent.category.HOME")
+            ime = observe_role("settings","--user",self.user,"get","secure","default_input_method")
+            self.verify()
+            if self.current_user()!=self.user:
+                raise Refused("Current Android user changed during planning")
+            if package not in self.packages():
+                raise Refused("Package disappeared during planning")
+            return removal_plan(package,self.user,"system" if package in system else "third_party",
+                                state,home,ime)
         if args.command == "inspect":
             return permission_details(self.shell("dumpsys", "package", package), package, self.user)
         return {"package": package, **parse_services(self.shell("dumpsys", "activity", "services", package))}
@@ -326,7 +411,7 @@ def main(argv=None):
     for command in ("packages", "processes"):
         p = subs.add_parser(command)
         p.add_argument("--names", action="store_true", help="Explicitly disclose names to local stdout")
-    for command in ("inspect", "services"):
+    for command in ("inspect", "services", "removal-plan"):
         subs.add_parser(command).add_argument("package")
     args = parser.parse_args(argv)
     try:
