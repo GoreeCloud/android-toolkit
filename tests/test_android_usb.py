@@ -7,7 +7,7 @@ import time
 from unittest.mock import patch
 from tools.android_usb import (Device, Refused, parse_usb, parse_packages,
                                parse_processes, parse_services, parse_details,
-                               bounded_capture, local_environment, checked, require_local_server)
+                               bounded_capture, local_environment, checked, require_local_server, permission_details)
 
 HEADER = "List of devices attached\n"
 USB = "fake device usb:1-1 transport_id:8\n"
@@ -89,6 +89,54 @@ class DeviceTests(unittest.TestCase):
         d=Device("/fake",self.run_adb); count=len(self.calls)
         with self.assertRaises(Refused): d.execute(argparse.Namespace(command="inspect",package="org.example;id"))
         self.assertEqual(len(self.calls),count)
+class PermissionTests(unittest.TestCase):
+    def fixture(self):
+        return ("Packages:\n  Package [org.example] (fixture):\n"
+                "    versionName=1.2\n    versionCode=3 minSdk=26\n"
+                "    requested permissions:\n      android.permission.CAMERA\n"
+                "      android.permission.RECORD_AUDIO\n      org.example.CUSTOM\n"
+                "    install permissions:\n      org.example.CUSTOM: granted=true\n"
+                "    User 0: installed=true hidden=false\n      runtime permissions:\n"
+                "        android.permission.CAMERA: granted=true, flags=[ USER_SET]\n"
+                "        android.permission.RECORD_AUDIO: granted=false\n"
+                "    User 10: installed=true hidden=false\n      runtime permissions:\n"
+                "        android.permission.CAMERA: granted=false\n"
+                "Queries:\n    User 0:\n      runtime permissions:\n"
+                "        android.permission.CAMERA: granted=false\n")
+    def test_current_profile(self):
+        d=permission_details(self.fixture(),"org.example","0")
+        self.assertEqual(d["runtime_permission_states"],{"android.permission.CAMERA":"granted","android.permission.RECORD_AUDIO":"denied"})
+        self.assertEqual(d["install_permission_states"],{"org.example.CUSTOM":"granted"})
+        self.assertEqual(d["runtime_unknown"],["org.example.CUSTOM"])
+        self.assertIsNone(d["granted_permissions"])
+    def test_other_profile(self):
+        d=permission_details(self.fixture(),"org.example","10")
+        self.assertEqual(d["runtime_permission_states"],{"android.permission.CAMERA":"denied"})
+        self.assertIn("android.permission.RECORD_AUDIO",d["runtime_unknown"])
+    def test_missing_user(self):
+        with self.assertRaises(Refused): permission_details(self.fixture(),"org.example","99")
+    def test_not_installed(self):
+        with self.assertRaises(Refused): permission_details(self.fixture().replace("User 0: installed=true","User 0: installed=false"),"org.example","0")
+    def test_duplicate_user(self):
+        with self.assertRaises(Refused): permission_details(self.fixture().replace("User 10:","User 0:"),"org.example","0")
+    def test_wrong_package(self):
+        with self.assertRaises(Refused): permission_details(self.fixture(),"org.other","0")
+    def test_missing_runtime(self):
+        text=self.fixture().replace("      runtime permissions:\n        android.permission.CAMERA: granted=true, flags=[ USER_SET]\n        android.permission.RECORD_AUDIO: granted=false\n","")
+        self.assertIsNone(permission_details(text,"org.example","0")["runtime_permission_states"])
+    def test_empty_runtime(self):
+        text=self.fixture().replace("        android.permission.CAMERA: granted=true, flags=[ USER_SET]\n        android.permission.RECORD_AUDIO: granted=false\n","")
+        self.assertEqual(permission_details(text,"org.example","0")["runtime_permission_states"],{})
+    def test_unrequested_row(self):
+        with self.assertRaises(Refused): permission_details(self.fixture().replace("android.permission.CAMERA: granted=true","android.permission.OTHER: granted=true"),"org.example","0")
+    def test_duplicate_grant(self):
+        text=self.fixture().replace("        android.permission.RECORD_AUDIO: granted=false","        android.permission.CAMERA: granted=false")
+        with self.assertRaises(Refused): permission_details(text,"org.example","0")
+    def test_malformed_grant(self):
+        with self.assertRaises(Refused): permission_details(self.fixture().replace("granted=false","granted=maybe"),"org.example","0")
+    def test_duplicate_packages_heading(self):
+        with self.assertRaises(Refused): permission_details(self.fixture()+"Packages:\n","org.example","0")
+
 class CaptureTests(unittest.TestCase):
     def run_python(self, source, **kw):
         return bounded_capture([sys.executable, "-I", "-c", source], **kw)

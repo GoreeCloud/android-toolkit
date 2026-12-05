@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "0.1.1-dev"
+VERSION = "0.1.2-dev"
 PACKAGE = re.compile(r"(?:android|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)")
 MAX_OUTPUT = 2_000_000
 
@@ -177,6 +177,83 @@ def parse_details(output, package):
             "granted_permissions": None,
             "grant_note": "Per-profile grant parsing not qualified; no inference from mixed dumps."}
 
+def package_block(output, package):
+    lines = output.splitlines()
+    starts = [i for i, line in enumerate(lines) if line == "Packages:"]
+    if len(starts) != 1:
+        raise Refused("Unique package section unavailable")
+    group = []
+    for line in lines[starts[0]+1:]:
+        if line and not line.startswith(" "):
+            break
+        group.append(line)
+    headers = [i for i, line in enumerate(group) if re.match(r"^  Package \[", line)]
+    matching = [i for i in headers if re.match(r"^  Package \[" + re.escape(package) + r"\] ", group[i])]
+    if len(matching) != 1:
+        raise Refused("Unique package record unavailable")
+    start = matching[0]
+    end = next((j for j in headers if j > start), len(group))
+    return group[start:end]
+
+def child_section(lines, heading, indent):
+    needle = " " * indent + heading
+    hits = [i for i, line in enumerate(lines) if line == needle]
+    if not hits:
+        return None
+    if len(hits) != 1:
+        raise Refused("Duplicate permission section")
+    rows = []
+    for line in lines[hits[0]+1:]:
+        if not line.strip():
+            continue
+        width = len(line)-len(line.lstrip(" "))
+        if width <= indent:
+            break
+        if width != indent+2:
+            raise Refused("Unexpected permission indentation")
+        rows.append(line.strip())
+    return rows
+
+def grant_rows(rows, requested):
+    if rows is None:
+        return None
+    states = {}
+    for row in rows:
+        m = re.fullmatch(r"([^: ]+): granted=(true|false)(?:, flags=\[[^\r\n]*\])?", row)
+        if not m or not PACKAGE.fullmatch(m[1]) or m[1] not in requested or m[1] in states:
+            raise Refused("Unrecognized or contradictory permission evidence")
+        states[m[1]] = "granted" if m[2]=="true" else "denied"
+    return states
+
+def permission_details(output, package, user):
+    block = package_block(output, package)
+    details = parse_details("\n".join(block), package)
+    req = child_section(block, "requested permissions:", 4)
+    if req is None:
+        details.update({"permission_evidence":"requested section unavailable",
+                        "install_permission_states":None, "runtime_permission_states":None})
+        return details
+    if any(not PACKAGE.fullmatch(name) for name in req) or len(set(req)) != len(req):
+        raise Refused("Malformed requested permission evidence")
+    users = [i for i, line in enumerate(block) if re.match(r"^    User [0-9]+:", line)]
+    matches = [i for i in users if block[i].startswith("    User " + user + ":")]
+    if len(matches)!=1 or not re.search(r"\binstalled=true(?:\s|$)", block[matches[0]]):
+        raise Refused("Current user package record unavailable")
+    start = matches[0]
+    end = next((j for j in users if j>start), len(block))
+    section = block[start:end]
+    requested = set(req)
+    install = grant_rows(child_section(block[:users[0]], "install permissions:", 4), requested)
+    runtime = grant_rows(child_section(section, "runtime permissions:", 6), requested)
+    if install is not None and runtime is not None and any(install[k]!=runtime[k] for k in install.keys() & runtime.keys()):
+        raise Refused("Conflicting install and runtime permission evidence")
+    # Absence is not denial; package-wide installation evidence is not a user-specific grant.
+    details.update({"user":int(user), "requested_permissions":sorted(requested),
+                    "install_permission_states":install, "runtime_permission_states":runtime,
+                    "runtime_unknown":sorted(requested-set(runtime or {})),
+                    "grant_note":"Runtime states are observed for the current user; install states are package-wide. Missing evidence is unknown. AppOps, special access, policy and effective access are not evaluated."})
+    return details
+
 class Device:
     def __init__(self, adb, run=checked):
         self.adb, self.run = adb, run
@@ -237,7 +314,7 @@ class Device:
         if package not in self.packages():
             raise Refused("Package not installed in current user")
         if args.command == "inspect":
-            return parse_details(self.shell("dumpsys", "package", package), package)
+            return permission_details(self.shell("dumpsys", "package", package), package, self.user)
         return {"package": package, **parse_services(self.shell("dumpsys", "activity", "services", package))}
 
 def main(argv=None):
