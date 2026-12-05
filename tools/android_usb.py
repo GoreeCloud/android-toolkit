@@ -3,28 +3,95 @@
 """Owner-local, read-only USB Android inventory. No mutation or network API."""
 import argparse
 import json
+import os
+import selectors
+import socket
+import time
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "0.1.0-dev"
+VERSION = "0.1.1-dev"
 PACKAGE = re.compile(r"(?:android|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)")
 MAX_OUTPUT = 2_000_000
 
 class Refused(Exception):
     pass
 
-def checked(adb, *args):
+ADB_HOST = "127.0.0.1"
+ADB_PORT = 5037
+READ_TIMEOUT = 15.0
+
+def local_environment():
+    # Do not inherit endpoint, serial, key-path, loader or Python overrides.
+    return {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+
+def require_local_server():
+    # A pre-existing loopback listener is required. This is reachability,
+    # not authentication of the daemon; the local owner/host is trusted.
     try:
-        result = subprocess.run([adb, *args], stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=15, check=False)
+        with socket.create_connection((ADB_HOST, ADB_PORT), timeout=1.0):
+            pass
+    except OSError:
+        raise Refused("Existing local ADB server unavailable") from None
+
+def bounded_capture(argv, *, timeout=READ_TIMEOUT, limit=MAX_OUTPUT, env=None):
+    if timeout <= 0 or limit < 1:
+        raise Refused("Invalid read limits")
+    deadline = time.monotonic() + timeout
+    buffers = [bytearray(), bytearray()]
+    try:
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, close_fds=True) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    for i, stream in enumerate((proc.stdout, proc.stderr)):
+                        os.set_blocking(stream.fileno(), False)
+                        selector.register(stream, selectors.EVENT_READ, i)
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise Refused("ADB read timed out")
+                        events = selector.select(remaining)
+                        if not events:
+                            raise Refused("ADB read timed out")
+                        for key, _ in events:
+                            target = buffers[key.data]
+                            try:
+                                chunk = os.read(key.fd, min(65536, limit - len(target) + 1))
+                            except BlockingIOError:
+                                continue
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            if len(target) + len(chunk) > limit:
+                                raise Refused("ADB response exceeded streaming output limit")
+                            target.extend(chunk)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Refused("ADB read timed out")
+                code = proc.wait(timeout=remaining)
+                return code, bytes(buffers[0]), bytes(buffers[1])
+            except BaseException:
+                # Kill only this client, never the shared ADB daemon.
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+                raise
     except (OSError, subprocess.TimeoutExpired):
         raise Refused("ADB unavailable or timed out") from None
-    if result.returncode or len(result.stdout) > MAX_OUTPUT or len(result.stderr) > MAX_OUTPUT:
-        raise Refused("ADB failed or response exceeded output limit")
+
+def checked(adb, *args):
+    require_local_server()
+    code, stdout, stderr = bounded_capture(
+        [adb, "-H", ADB_HOST, "-P", str(ADB_PORT), *args],
+        env=local_environment())
+    if code or stderr.strip():
+        raise Refused("ADB failed or emitted a diagnostic")
     try:
-        output = result.stdout.decode("utf-8", errors="strict")
+        output = stdout.decode("utf-8", errors="strict")
     except UnicodeError:
         raise Refused("Invalid ADB response encoding") from None
     if re.search(r"Permission Denial|SecurityException|^error:|^Error:", output, re.M):
@@ -122,6 +189,8 @@ class Device:
             raise Refused("USB target changed")
         if self.run(self.adb, "-d", "get-serialno").strip() != self.serial:
             raise Refused("USB selection mismatch")
+        if self.run(self.adb, "-t", self.transport, "get-serialno").strip() != self.serial:
+            raise Refused("Pinned transport identity mismatch")
         if self.run(self.adb, "-t", self.transport, "get-state").strip() != "device":
             raise Refused("Pinned transport unavailable")
 
@@ -185,7 +254,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         adb = Path(args.adb)
-        if not adb.is_absolute() or not adb.is_file():
+        if not adb.is_absolute() or not adb.is_file() or not os.access(adb, os.X_OK):
             raise Refused("ADB must be an existing absolute executable path")
         result = Device(str(adb)).execute(args)
         print(json.dumps(result, ensure_ascii=True, sort_keys=True))

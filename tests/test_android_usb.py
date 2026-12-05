@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import unittest
+import os
+import sys
+import time
+from unittest.mock import patch
 from tools.android_usb import (Device, Refused, parse_usb, parse_packages,
-                               parse_processes, parse_services, parse_details)
+                               parse_processes, parse_services, parse_details,
+                               bounded_capture, local_environment, checked, require_local_server)
 
 HEADER = "List of devices attached\n"
 USB = "fake device usb:1-1 transport_id:8\n"
@@ -47,12 +52,14 @@ class DeviceTests(unittest.TestCase):
     def setUp(self):
         self.inventory=HEADER+USB
         self.user="0"
+        self.pinned_serial="fake"
         self.calls=[]
         self.third="package:org.example\n"
     def run_adb(self, adb, *args):
         self.calls.append(args)
         if args==("devices","-l"): return self.inventory
         if args==("-d","get-serialno"): return "fake\n"
+        if args==("-t","8","get-serialno"): return self.pinned_serial+"\n"
         if args==("-t","8","get-state"): return "device\n"
         if args==("-t","8","shell","am","get-current-user"): return self.user+"\n"
         if args[-1]=="ro.build.version.sdk": return "37\n"
@@ -65,6 +72,9 @@ class DeviceTests(unittest.TestCase):
     def test_target_swap(self):
         d=Device("/fake",self.run_adb)
         self.inventory=HEADER+"other device usb:1-1 transport_id:9\n"
+        with self.assertRaises(Refused): d.shell("getprop","ro.build.version.sdk")
+    def test_pinned_identity_mismatch(self):
+        d=Device("/fake",self.run_adb); self.pinned_serial="other"
         with self.assertRaises(Refused): d.shell("getprop","ro.build.version.sdk")
     def test_user_swap(self):
         d=Device("/fake",self.run_adb); self.user="10"
@@ -79,4 +89,47 @@ class DeviceTests(unittest.TestCase):
         d=Device("/fake",self.run_adb); count=len(self.calls)
         with self.assertRaises(Refused): d.execute(argparse.Namespace(command="inspect",package="org.example;id"))
         self.assertEqual(len(self.calls),count)
+class CaptureTests(unittest.TestCase):
+    def run_python(self, source, **kw):
+        return bounded_capture([sys.executable, "-I", "-c", source], **kw)
+    def test_dual_stream(self):
+        code, out, err = self.run_python("import sys; print('ok'); print('note', file=sys.stderr)")
+        self.assertEqual((code,out,err),(0,b"ok\n",b"note\n"))
+    def test_exact_limit(self):
+        self.assertEqual(self.run_python("import sys; sys.stdout.write('x'*64)", limit=64)[1], b"x"*64)
+    def test_stdout_overflow(self):
+        with self.assertRaises(Refused):
+            self.run_python("import sys; sys.stdout.write('x'*1000000)", limit=64)
+    def test_stderr_overflow(self):
+        with self.assertRaises(Refused):
+            self.run_python("import sys; sys.stderr.write('x'*1000000)", limit=64)
+    def test_timeout(self):
+        start=time.monotonic()
+        with self.assertRaises(Refused):
+            self.run_python("import time; time.sleep(10)", timeout=0.1)
+        self.assertLess(time.monotonic()-start, 3)
+    def test_exit_code(self):
+        self.assertEqual(self.run_python("raise SystemExit(7)")[0],7)
+    def test_env_allowlist(self):
+        with patch.dict(os.environ, {"ADB_SERVER_SOCKET":"tcp:fake:5037","ANDROID_SERIAL":"fake","LD_PRELOAD":"fake"}):
+            env=local_environment()
+        self.assertEqual(set(env),{"HOME","PATH","LANG","LC_ALL"})
+    def test_local_endpoint(self):
+        with patch("tools.android_usb.require_local_server") as server, patch("tools.android_usb.bounded_capture", return_value=(0,b"device\n",b"")) as run:
+            self.assertEqual(checked("/fake","-d","get-state"),"device\n")
+        server.assert_called_once()
+        self.assertEqual(run.call_args.args[0],["/fake","-H","127.0.0.1","-P","5037","-d","get-state"])
+    def test_server_unavailable(self):
+        with patch("tools.android_usb.socket.create_connection", side_effect=OSError):
+            with self.assertRaises(Refused): require_local_server()
+    def test_diagnostic_refuses(self):
+        with patch("tools.android_usb.require_local_server"), patch("tools.android_usb.bounded_capture", return_value=(0,b"partial",b"warning")):
+            with self.assertRaises(Refused): checked("/fake","devices","-l")
+    def test_denial_refuses(self):
+        with patch("tools.android_usb.require_local_server"), patch("tools.android_usb.bounded_capture", return_value=(0,b"Permission Denial",b"")):
+            with self.assertRaises(Refused): checked("/fake","devices","-l")
+    def test_invalid_utf8_refuses(self):
+        with patch("tools.android_usb.require_local_server"), patch("tools.android_usb.bounded_capture", return_value=(0,bytes([255]),b"")):
+            with self.assertRaises(Refused): checked("/fake","devices","-l")
+
 if __name__=="__main__": unittest.main()
