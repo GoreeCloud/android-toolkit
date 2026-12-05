@@ -1,5 +1,7 @@
 # GoreeCloud Android Toolkit
 
+**Shared foundations for native Android.**
+
 **GoreeCloud Android Toolkit** is the shared development foundation for my native GoreeCloud Android products. This public repository holds reusable Android/JVM libraries, Android-specific platform integrations, developer quality tools, and repeatable build checks. It is **not** an Android app, a replacement for Android's official SDK, or a substitute for [GoreeCloud UI](https://github.com/GoreeCloud/gc-ui), the ecosystem's experience authority.
 
 **Stage:** early working source foundation. The [expanded SDK validation run](https://github.com/GoreeCloud/android-toolkit/actions/runs/40802885608) passed Python tooling tests, Java core checks, the Android AAR build, instrumented-test APK compilation, and a non-shipping Android consumer fixture build. API 26 and API 35 emulator tests passed in [run 40802885548](https://github.com/GoreeCloud/android-toolkit/actions/runs/40802885548); real consumer-app integration, additional physical-device/OEM validation, and release acceptance remain outstanding. The [single-device Android 16 test](docs/ANDROID-DEVICE-TESTS.md) passed with a documented local JDK toolchain workaround. No Maven publication, signed distribution APK, or production runtime validation is asserted.
