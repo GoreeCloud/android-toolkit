@@ -7,11 +7,14 @@ import json
 import os
 import re
 import stat
+import selectors
+import subprocess
+import time
 import sys
 import tempfile
 from pathlib import Path
 
-from tools.android_usb import Device, Refused, PACKAGE, bounded_capture, local_environment, parse_details
+from tools.android_usb import Device, Refused, PACKAGE, bounded_capture, local_environment, parse_details, require_local_server
 
 MAX_APK = 300 * 1024 * 1024
 HEX = re.compile(r"[0-9a-fA-F]{64}")
@@ -99,6 +102,107 @@ def parse_signer(output, expected):
         raise Refused("APK signer digest mismatch")
     return certs[0].lower()
 
+def installed_code_path(output, package):
+    # Only a single selected third-party base APK in Android's package code area.
+    # Never read app data, arbitrary paths, system APKs, or split packages.
+    lines = output.strip().splitlines()
+    pattern = r"package:/data/app/(?:~~[A-Za-z0-9_=-]+/)?" + re.escape(package) + r"-[A-Za-z0-9_=-]+/base\.apk"
+    if len(lines)!=1 or not re.fullmatch(pattern, lines[0]):
+        raise Refused("Single installed third-party base APK path unavailable")
+    return lines[0][8:]
+
+def stream_code(device, remote, target, expected_size, timeout=90):
+    if not 0 < expected_size <= MAX_APK:
+        raise Refused("Installed APK size outside bounds")
+    device.verify()
+    if device.current_user()!=device.user:
+        raise Refused("Current user changed")
+    require_local_server()
+    argv=[device.adb,"-H","127.0.0.1","-P","5037","-t",device.transport,
+          "exec-out","cat",remote]
+    # The remote path was validated by installed_code_path; no caller-supplied shell fragments.
+    digest=hashlib.sha256()
+    deadline=time.monotonic()+timeout
+    size=0
+    try:
+        with target.open("xb") as out, subprocess.Popen(argv,stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=local_environment(),close_fds=True) as proc:
+            try:
+                with selectors.DefaultSelector() as sel:
+                    for label, pipe in (("data",proc.stdout),("diagnostic",proc.stderr)):
+                        os.set_blocking(pipe.fileno(),False)
+                        sel.register(pipe,selectors.EVENT_READ,label)
+                    while sel.get_map():
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0: raise Refused("Installed APK read timed out")
+                        events=sel.select(remaining)
+                        if not events: raise Refused("Installed APK read timed out")
+                        for key,_ in events:
+                            try: chunk=os.read(key.fd,65536)
+                            except BlockingIOError: continue
+                            if not chunk:
+                                sel.unregister(key.fileobj)
+                                continue
+                            if key.data=="diagnostic":
+                                raise Refused("Installed APK read diagnostic")
+                            size+=len(chunk)
+                            if size>expected_size or size>MAX_APK:
+                                raise Refused("Installed APK read exceeded expected size")
+                            digest.update(chunk)
+                            out.write(chunk)
+                if proc.wait(timeout=max(.001,deadline-time.monotonic())) or size!=expected_size:
+                    raise Refused("Incomplete installed APK code read")
+            except BaseException:
+                if proc.poll() is None: proc.kill()
+                proc.wait(timeout=2)
+                raise
+        target.chmod(0o400)
+    except (OSError,subprocess.TimeoutExpired):
+        raise Refused("Installed APK code read unavailable") from None
+    device.verify()
+    if device.current_user()!=device.user:
+        raise Refused("Current user changed during installed code read")
+    return digest.hexdigest()
+
+def installed_signer(device, package, version, sdk, aapt, signer, target):
+    if package not in device.packages("-3") or package in device.packages("-s"):
+        raise Refused("Installed signer comparison limited to third-party packages")
+    def path():
+        return installed_code_path(device.shell("pm","path","--user",device.user,package),package)
+    remote=path()
+    def remote_digest():
+        text=device.shell("sha256sum",remote).strip()
+        match=re.fullmatch(r"([a-fA-F0-9]{64})  "+re.escape(remote),text)
+        if not match: raise Refused("Installed APK digest unavailable")
+        return match[1].lower()
+    def current_version():
+        return parse_details(device.shell("dumpsys","package",package),package)["version_code"]
+    before=remote_digest()
+    length=device.shell("stat","-c","%s",remote).strip()
+    if not re.fullmatch(r"[0-9]{1,10}",length):
+        raise Refused("Installed APK size unavailable")
+    if current_version()!=version: raise Refused("Installed version changed")
+    local=stream_code(device,remote,target,int(length))
+    if local!=before or path()!=remote or remote_digest()!=before or current_version()!=version:
+        raise Refused("Installed APK changed during read")
+    manifest=parse_badging(tool_output([aapt,"dump","badging",str(target)]))
+    if manifest["package"]!=package or manifest["version_code"]!=version:
+        raise Refused("Installed APK manifest identity mismatch")
+    output=tool_output([signer,"verify","--verbose","--print-certs","--min-sdk-version",str(sdk),"--max-sdk-version",str(sdk),str(target)])
+    counts=re.findall(r"^Number of signers: ([0-9]+)$",output,re.M)
+    certs=re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest: ([a-fA-F0-9]{64})$",output,re.M)
+    if counts!=["1"] or len(certs)!=1 or "Verifies" not in output.splitlines():
+        raise Refused("Installed single signer unavailable")
+    if path()!=remote or remote_digest()!=before or current_version()!=version:
+        raise Refused("Installed APK changed during verification")
+    return certs[0].lower()
+
+def signer_evidence(incoming, installed):
+    if installed is None:
+        return {"status":"unavailable","exact_match":None,"rotation_lineage_verified":False}
+    return {"status":"exact_match" if incoming==installed else "different_signer",
+            "exact_match":incoming==installed,"rotation_lineage_verified":False}
+
 def compare(manifest, sdk, abis, installed, free, size):
     blockers, unknown = [], ["source_provenance_and_approval", "installed_signer_or_lineage",
                              "android_install_policy_and_special_constraints", "recovery_and_data_preservation",
@@ -132,6 +236,7 @@ def trusted_executable(path):
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument("apk",type=Path)
+    p.add_argument("--compare-installed-signer",action="store_true",help="Opt in to temporary read of selected installed APK code only")
     for n in ("adb","aapt2","apksigner","expected-sha256","expected-signer","expected-package"):
         p.add_argument("--"+n,required=True)
     a=p.parse_args(argv)
@@ -168,6 +273,18 @@ def main(argv=None):
                 raise Refused("Device storage evidence unavailable")
             free=int(df[1].split()[3])*1024
             outcome=compare(manifest,sdk,abi,installed,free,size)
+            evidence=signer_evidence(cert,None)
+            if a.compare_installed_signer and installed is not None:
+                observed=installed_signer(device,manifest["package"],installed,sdk,aapt,signer,Path(tmp)/"installed-base.apk")
+                evidence=signer_evidence(cert,observed)
+                if not evidence["exact_match"]:
+                    outcome["known_blockers"].append("installed_signer_differs")
+                    outcome["decision"]="blocked"
+            if evidence["exact_match"]:
+                outcome["unresolved_checks"].remove("installed_signer_or_lineage")
+                outcome["unresolved_checks"].append("rotation_lineage_and_platform_update_acceptance")
+            outcome["installed_signer_evidence"]=evidence
+
             print(json.dumps({**outcome,"manifest":manifest,"apk_sha256":a.expected_sha256.lower(),
                 "apk_bytes":size,"signer_sha256":cert,"signature_verified":True,
                 "android_api":sdk,"user":int(device.user),"installed_version_code":installed,
