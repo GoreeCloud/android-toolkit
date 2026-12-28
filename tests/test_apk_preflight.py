@@ -6,7 +6,7 @@ import sys
 from unittest.mock import patch
 from pathlib import Path
 from tools.android_usb import Refused
-from tools.apk_preflight import snapshot, parse_badging, parse_signer, compare, installed_code_path, signer_evidence, stream_code
+from tools.apk_preflight import snapshot, parse_badging, parse_signer, compare, installed_code_path, signer_evidence, stream_code, installed_version
 
 DIGEST="a"*64
 BADGING="package: name='org.example.app' versionCode='7' versionName='1'\nsdkVersion:'26'\ntargetSdkVersion:'35'\nnative-code: 'arm64-v8a'\n"
@@ -62,6 +62,30 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(signer_evidence(DIGEST,"b"*64)["status"],"different_signer")
     def test_signer_unavailable(self):
         self.assertIsNone(signer_evidence(DIGEST,None)["exact_match"])
+class InstalledVersionTests(unittest.TestCase):
+    RUNNING="  Package [org.example.app] (1a):\n    versionCode=%s minSdk=26 targetSdk=35\n    versionName=%s\n"
+    def dump(self,*running,hidden=()):
+        text="Activity Resolver Table:\n  x\n\nPackages:\n"+"".join(self.RUNNING%v for v in running)
+        if hidden: text+="\nHidden system packages:\n"+"".join(self.RUNNING%v for v in hidden)
+        return text+"\nQueries:\n  none\n"
+    def test_ordinary_app(self):
+        self.assertEqual(installed_version(self.dump((2,"0.2")),"org.example.app"),2)
+    def test_updated_system_app_counts_the_running_version(self):
+        self.assertEqual(installed_version(self.dump((2,"0.2"),hidden=[(1,"0.1")]),"org.example.app"),2)
+    def test_updated_system_app_still_blocks_a_downgrade(self):
+        installed=installed_version(self.dump((9,"0.9"),hidden=[(1,"0.1")]),"org.example.app")
+        manifest={"package":"org.example.app","version_code":5,"min_sdk":26,"target_sdk":35,"declared_native_abis":["arm64-v8a"]}
+        self.assertEqual(compare(manifest,35,["arm64-v8a"],installed,10**9,1)["decision"],"blocked")
+    def test_two_running_records_refused(self):
+        with self.assertRaises(Refused): installed_version(self.dump((2,"0.2"),(3,"0.3")),"org.example.app")
+    def test_only_hidden_refused(self):
+        with self.assertRaises(Refused): installed_version(self.dump(hidden=[(1,"0.1")]),"org.example.app")
+    def test_two_versions_in_one_record_refused(self):
+        text=self.dump((2,"0.2")).replace("    versionName=0.2\n","    versionName=0.2\n    versionCode=3 minSdk=26\n")
+        with self.assertRaises(Refused): installed_version(text,"org.example.app")
+    def test_other_package_refused(self):
+        with self.assertRaises(Refused): installed_version(self.dump((2,"0.2")),"org.example.other")
+
 class InstalledStreamTests(unittest.TestCase):
     class FakeDevice:
         user="0"

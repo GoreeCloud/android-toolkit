@@ -9,3 +9,7 @@ Supply expectations from independently trusted release records, not values copie
 ## Optional installed-signer comparison
 
 Add --compare-installed-signer to explicitly read only the selected current-user third-party application's single installed base APK code into the same private temporary directory. Strict package-bound /data/app path validation, bounded streaming, pinned USB transport, size/digest checks before and after, current package version and manifest identity checks, and API-specific apksigner verification. No application data, split packages, system APKs, or arbitrary paths. The temporary APK code is discarded on normal completion; abrupt process/host termination can leave a private temp directory for owner cleanup. Exact single-signer match is evidence only; differing signer blocks the plan, rotation lineage and platform update acceptance are not qualified. No mutation authorization. The selected device and trusted SDK are required.
+
+## Apps that came with the system
+
+Android lists an updated system app twice: the running one, and the original it hides. The preflight compares with the running one. It still refuses when that record is missing, appears twice or names more than one version.

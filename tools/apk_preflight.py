@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from tools.android_usb import Device, Refused, PACKAGE, bounded_capture, local_environment, parse_details, require_local_server
+from tools.android_usb import Device, Refused, PACKAGE, bounded_capture, local_environment, package_block, parse_details, require_local_server
 
 MAX_APK = 300 * 1024 * 1024
 HEX = re.compile(r"[0-9a-fA-F]{64}")
@@ -101,6 +101,12 @@ def parse_signer(output, expected):
     if certs[0].lower()!=expected.lower():
         raise Refused("APK signer digest mismatch")
     return certs[0].lower()
+
+def installed_version(output, package):
+    # An app that came with the system and was updated is listed twice: the running
+    # one under "Packages:", the original under "Hidden system packages:". Only the
+    # running one counts, and it must be there exactly once with one version.
+    return parse_details("\n".join(package_block(output, package)), package)["version_code"]
 
 def installed_code_path(output, package):
     # Only a single selected third-party base APK in Android's package code area.
@@ -267,7 +273,7 @@ def main(argv=None):
             parse_signer(tool_output([signer,"verify","--verbose","--print-certs","--min-sdk-version",str(sdk),"--max-sdk-version",str(sdk),str(copy)]),a.expected_signer)
             installed=None
             if manifest["package"] in device.packages():
-                installed=parse_details(device.shell("dumpsys","package",manifest["package"]),manifest["package"])["version_code"]
+                installed=installed_version(device.shell("dumpsys","package",manifest["package"]),manifest["package"])
             df=device.shell("df","-k","/data").splitlines()
             if len(df)!=2 or len(df[1].split())!=6 or not df[1].split()[3].isdigit():
                 raise Refused("Device storage evidence unavailable")
