@@ -10,3 +10,13 @@ I require shared Android libraries to minimize permissions, local data exposure,
 - `audit_tracked.py` rejects well-known sensitive tracked filenames, symlinks, and common generic, RSA, EC, OpenSSH, DSA, and encrypted PEM private-key headers. This static check is intentionally incomplete and cannot establish an absence of leaks. Review all public changes for personal data and secrets.
 
 Do not commit signing keystores, credentials, user records, local Gradle caches, Android SDK paths, `local.properties`, or third-party copyrighted source without proper attribution and licensing. There is no automatic telemetry or network service in this toolkit.
+
+## Report a problem
+
+Security problems in Android Toolkit go to **GoreeCloud Support**, like those of every GoreeCloud product. Please don't open a public issue.
+
+1. Open the [private form](https://github.com/GoreeCloud/support/security/advisories/new). Only GoreeCloud can read what you write there. You need a GitHub account.
+2. Write "Android Toolkit", and the version or the commit.
+3. Say what happens and how to make it happen again. Leave out passwords, keys and personal data, yours and those of other people.
+
+Support has no server of its own yet. Until it has, this form on GitHub takes its place.
